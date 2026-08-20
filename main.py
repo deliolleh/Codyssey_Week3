@@ -426,6 +426,33 @@ def collect_performance_rows(raw_patterns, filters, user_case):
     return rows
 
 
+def print_summary(results):
+    """전체/통과/실패 개수와 실패 케이스 목록을 출력한다."""
+    total = len(results)
+    passed = sum(1 for result in results if result['passed'])
+
+    print(f'총 테스트: {total}개')
+    print(f'통과: {passed}개')
+    print(f'실패: {total - passed}개')
+
+    if total == passed:
+        return
+
+    print()
+    print('실패 케이스:')
+    for result in results:
+        if result['passed']:
+            continue
+
+        detail = result['reason']
+        # 점수 계산까지 간 케이스는 판정 결과를 함께 남겨 원인을 구분한다.
+        if result['verdict'] is not None:
+            detail += (f' (판정 {result["verdict"]}, '
+                       f'expected {result["expected"]})')
+
+        print(f'- {result["name"]}: {detail}')
+
+
 def run_json_mode(user_case):
     """모드 2: data.json의 필터와 패턴을 읽어 일괄 판정한다."""
     data = load_json(DATA_FILE)
@@ -442,6 +469,9 @@ def run_json_mode(user_case):
     print_header(3, f'성능 분석 (평균/{REPEAT_COUNT}회)')
     print_performance_table(
         collect_performance_rows(raw_patterns, filters, user_case))
+
+    print_header(4, '결과 요약')
+    print_summary(results)
 
     return results
 
