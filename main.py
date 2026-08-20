@@ -1,8 +1,12 @@
 """Mini NPU Simulator - MAC 연산 기반 패턴 판별기."""
 
 import json
+import time
 
 DATA_FILE = 'data.json'
+
+# 성능 측정 시 MAC 연산을 반복할 횟수 (과제 최소 기준 10회)
+REPEAT_COUNT = 10
 
 # 프로그램 내부에서 사용하는 표준 라벨
 CROSS = 'Cross'
@@ -141,8 +145,42 @@ def print_matrix(matrix):
         print('  ' + ' '.join(str(value) for value in row))
 
 
+def measure_mac_time(pattern, filter_matrix, repeat=REPEAT_COUNT):
+    """MAC 연산을 repeat번 반복하고 1회당 평균 시간(ms)을 반환한다.
+
+    타이머를 반복문 바깥에 한 번만 걸어, perf_counter() 호출 비용이
+    측정값에 섞이는 것을 줄인다. 반복문 안에는 MAC 연산 외에
+    출력이나 리스트 조작을 넣지 않아 순수 연산 구간만 재도록 한다.
+    """
+    start = time.perf_counter()
+    for _ in range(repeat):
+        mac(pattern, filter_matrix)
+    elapsed = time.perf_counter() - start
+
+    return elapsed / repeat * 1000
+
+
+def print_performance_table(rows):
+    """[(크기, 평균 시간 ms)] 목록을 표 형태로 출력한다.
+
+    한글은 터미널 폰트에 따라 차지하는 폭이 달라 숫자 칸이 어긋난다.
+    표 안에는 영문 라벨만 두고 한글 설명을 표 위에 따로 적어 정렬을 보장한다.
+    """
+    print('Size = 크기 | Time = 평균 시간(ms) | Ops = 연산 횟수(N^2)')
+    print('-' * 46)
+
+    labels = (f'{size}x{size}' for size, _ in rows)
+
+    print(f'{"Size":<6}' + ''.join(f'{label:>9}' for label in labels))
+    print(f'{"Time":<6}' + ''.join(f'{avg_ms:>9.4f}' for _, avg_ms in rows))
+    print(f'{"Ops":<6}' + ''.join(f'{size * size:>9}' for size, _ in rows))
+
+
 def run_user_mode():
-    """모드 1: 사용자에게 3x3 필터 2개와 패턴을 입력받아 판정한다."""
+    """모드 1: 사용자에게 3x3 필터 2개와 패턴을 입력받아 판정한다.
+
+    성능 분석에서 3x3 기준으로 재사용할 수 있도록 (패턴, 필터 A)를 반환한다.
+    """
     size = 3
 
     print_header(1, '필터 입력')
@@ -165,13 +203,21 @@ def run_user_mode():
     score_b = mac(pattern, filter_b)
     result = judge(score_a, score_b, 'A', 'B')
 
+    avg_ms = measure_mac_time(pattern, filter_a)
+
     print(f'A 점수: {score_a}')
     print(f'B 점수: {score_b}')
+    print(f'연산 시간(평균/{REPEAT_COUNT}회): {avg_ms:.4f} ms')
 
     if result == UNDECIDED:
         print(f'판정: 판정 불가 (|A-B| < {EPSILON})')
     else:
         print(f'판정: {result}')
+
+    print_header(4, f'성능 분석 (평균/{REPEAT_COUNT}회)')
+    print_performance_table([(size, avg_ms)])
+
+    return pattern, filter_a
 
 
 def load_json(path):
@@ -344,7 +390,43 @@ def analyze_patterns(raw_patterns, filters):
     return results
 
 
-def run_json_mode():
+def find_pattern_by_size(raw_patterns, size):
+    """해당 크기의 패턴 중 첫 번째 것을 찾아 반환한다. 없으면 None."""
+    if not isinstance(raw_patterns, dict):
+        return None
+
+    for name, case in raw_patterns.items():
+        if parse_size_key(name) != size or not isinstance(case, dict):
+            continue
+
+        pattern = case.get('input')
+        if get_size(pattern) == size:
+            return pattern
+
+    return None
+
+
+def collect_performance_rows(raw_patterns, filters, user_case):
+    """크기별 MAC 평균 시간을 측정해 [(크기, 평균 시간 ms)] 목록을 만든다.
+
+    3x3은 모드 1에서 사용자가 입력한 패턴과 필터를 그대로 사용하고,
+    나머지 크기는 data.json에서 읽은 실제 필터와 패턴으로 측정한다.
+    """
+    user_pattern, user_filter = user_case
+    rows = [(3, measure_mac_time(user_pattern, user_filter))]
+
+    for size in sorted(filters):
+        pattern = find_pattern_by_size(raw_patterns, size)
+        if pattern is None:
+            print(f'! size_{size} 패턴이 없어 성능 측정에서 제외합니다.')
+            continue
+
+        rows.append((size, measure_mac_time(pattern, filters[size][CROSS])))
+
+    return rows
+
+
+def run_json_mode(user_case):
     """모드 2: data.json의 필터와 패턴을 읽어 일괄 판정한다."""
     data = load_json(DATA_FILE)
     if data is None:
@@ -354,29 +436,53 @@ def run_json_mode():
     filters = load_filters(data.get('filters'))
 
     print_header(2, '패턴 분석 (라벨 정규화 적용)')
-    return analyze_patterns(data.get('patterns'), filters)
+    raw_patterns = data.get('patterns')
+    results = analyze_patterns(raw_patterns, filters)
+
+    print_header(3, f'성능 분석 (평균/{REPEAT_COUNT}회)')
+    print_performance_table(
+        collect_performance_rows(raw_patterns, filters, user_case))
+
+    return results
 
 
 def main():
-    """모드를 선택받아 해당 기능을 실행한다."""
+    """모드를 선택받아 실행한다.
+
+    모드 1이 사용한 3x3 패턴/필터를 user_case에 보관했다가 모드 2의
+    성능 분석에 넘긴다. 전역 변수 대신 이 함수만 값을 주고받아,
+    모드 사이의 의존 관계가 한곳에서 드러나게 한다.
+    """
+    user_case = None
     print('=== Mini NPU Simulator ===')
-    print()
-    print('[모드 선택]')
-    print('1. 사용자 입력 (3x3)')
-    print('2. data.json 분석')
 
     while True:
+        print()
+        print('[모드 선택]')
+        print('1. 사용자 입력 (3x3)')
+        print('2. data.json 분석')
+        print('0. 종료')
+
         choice = input('선택: ').strip()
 
-        if choice == '1':
-            run_user_mode()
+        if choice == '0':
+            print('프로그램을 종료합니다.')
             return
+
+        if choice == '1':
+            user_case = run_user_mode()
+            continue
 
         if choice == '2':
-            run_json_mode()
-            return
+            if user_case is None:
+                print('[안내] 3x3 성능 측정 기준이 없어 '
+                      '모드 1을 먼저 진행합니다.')
+                user_case = run_user_mode()
 
-        print('1 또는 2 중에서 선택하세요.')
+            run_json_mode(user_case)
+            continue
+
+        print('0, 1, 2 중에서 선택하세요.')
 
 
 if __name__ == '__main__':
