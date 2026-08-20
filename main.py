@@ -1,5 +1,9 @@
 """Mini NPU Simulator - MAC 연산 기반 패턴 판별기."""
 
+import json
+
+DATA_FILE = 'data.json'
+
 # 프로그램 내부에서 사용하는 표준 라벨
 CROSS = 'Cross'
 X = 'X'
@@ -170,9 +174,187 @@ def run_user_mode():
         print(f'판정: {result}')
 
 
+def load_json(path):
+    """JSON 파일을 읽어 딕셔너리로 반환한다. 실패하면 None을 반환한다.
+
+    파일이 없거나 문법이 깨진 경우는 특정 케이스가 아니라 모드 전체가
+    돌 수 없는 상황이므로, 예외를 그대로 띄우지 않고 안내 후 None을 준다.
+    """
+    try:
+        with open(path, 'r', encoding='utf-8') as data_file:
+            return json.load(data_file)
+    except FileNotFoundError:
+        print(f'오류: {path} 파일을 찾을 수 없습니다.')
+    except json.JSONDecodeError as error:
+        print(f'오류: {path} 파일의 JSON 형식이 올바르지 않습니다. ({error})')
+
+    return None
+
+
+def parse_size_key(key):
+    """'size_5' 또는 'size_5_1' 형태의 키에서 N을 뽑아낸다.
+
+    형식이 맞지 않으면 None을 반환해 호출한 쪽에서 오류로 처리한다.
+    """
+    if not isinstance(key, str):
+        return None
+
+    parts = key.split('_')
+    if len(parts) < 2 or parts[0] != 'size' or not parts[1].isdigit():
+        return None
+
+    return int(parts[1])
+
+
+def load_filters(raw_filters):
+    """원본 filters를 표준 라벨 기준의 크기별 딕셔너리로 정리한다.
+
+    {5: {'Cross': [[...]], 'X': [[...]]}, 13: {...}, 25: {...}} 형태로 만들어
+    패턴 키에서 뽑은 숫자로 바로 필터를 찾을 수 있게 한다.
+    """
+    filters = {}
+
+    if not isinstance(raw_filters, dict):
+        print('오류: filters 항목이 없거나 형식이 올바르지 않습니다.')
+        return filters
+
+    for key, group in raw_filters.items():
+        size = parse_size_key(key)
+        if size is None or not isinstance(group, dict):
+            print(f'✗ {key} 건너뜀 (필터 키 형식 오류)')
+            continue
+
+        matrices = {}
+        for raw_label, matrix in group.items():
+            label = normalize_label(raw_label)
+            if label is None:
+                print(f'✗ {key}.{raw_label} 건너뜀 (알 수 없는 라벨)')
+                continue
+
+            matrices[label] = matrix
+
+        if CROSS not in matrices or X not in matrices:
+            print(f'✗ {key} 건너뜀 (Cross/X 필터가 모두 필요합니다)')
+            continue
+
+        filters[size] = matrices
+        print(f'✓ {key:<8} 필터 로드 완료 (Cross, X)')
+
+    return filters
+
+
+def make_result(name, reason, cross_score=None, x_score=None,
+                verdict=None, expected=None, passed=False):
+    """케이스 하나의 판정 결과를 담는 딕셔너리를 만든다."""
+    return {
+        'name': name,
+        'cross_score': cross_score,
+        'x_score': x_score,
+        'verdict': verdict,
+        'expected': expected,
+        'passed': passed,
+        'reason': reason,
+    }
+
+
+def analyze_pattern(name, case, filters):
+    """패턴 한 개를 검증하고 판정해 결과 딕셔너리를 반환한다.
+
+    어떤 단계에서 걸리더라도 예외를 던지지 않고 FAIL 결과로 돌려주어,
+    한 케이스의 문제가 전체 실행을 멈추지 않도록 한다.
+    """
+    size = parse_size_key(name)
+    if size is None:
+        return make_result(name, '키 형식 오류 (size_N_idx 형태가 아님)')
+
+    if not isinstance(case, dict) or 'input' not in case:
+        return make_result(name, '패턴 데이터 오류 (input 항목 없음)')
+
+    pattern = case['input']
+    pattern_size = get_size(pattern)
+    if pattern_size is None:
+        return make_result(name, '패턴 데이터 오류 (정사각 행렬이 아님)')
+
+    if size not in filters:
+        return make_result(name, f'필터 없음 (size_{size} 필터를 찾을 수 없음)')
+
+    cross_filter = filters[size][CROSS]
+    x_filter = filters[size][X]
+
+    if not is_same_size(pattern, cross_filter):
+        return make_result(
+            name,
+            f'크기 불일치 (패턴 {pattern_size}x{pattern_size}, '
+            f'필터 {get_size(cross_filter)}x{get_size(cross_filter)})')
+
+    expected = normalize_label(case.get('expected'))
+    if expected is None:
+        return make_result(
+            name, f'라벨 오류 (알 수 없는 expected: {case.get("expected")!r})')
+
+    cross_score = mac(pattern, cross_filter)
+    x_score = mac(pattern, x_filter)
+    verdict = judge(cross_score, x_score, CROSS, X)
+
+    if verdict == expected:
+        reason = ''
+    elif verdict == UNDECIDED:
+        reason = '동점 규칙'
+    else:
+        reason = f'판정 불일치 (판정 {verdict}, expected {expected})'
+
+    return make_result(name, reason, cross_score, x_score, verdict,
+                       expected, verdict == expected)
+
+
+def print_result(result):
+    """케이스 한 개의 판정 결과를 화면에 출력한다."""
+    print(f'--- {result["name"]} ---')
+
+    if result['verdict'] is None:
+        print(f'FAIL: {result["reason"]}')
+        return
+
+    print(f'Cross 점수: {result["cross_score"]}')
+    print(f'X 점수: {result["x_score"]}')
+
+    mark = 'PASS' if result['passed'] else 'FAIL'
+    line = (f'판정: {result["verdict"]} | '
+            f'expected: {result["expected"]} | {mark}')
+
+    if result['reason']:
+        line += f' ({result["reason"]})'
+
+    print(line)
+
+
+def analyze_patterns(raw_patterns, filters):
+    """모든 패턴을 판정하고 결과 리스트를 반환한다."""
+    results = []
+
+    if not isinstance(raw_patterns, dict):
+        print('오류: patterns 항목이 없거나 형식이 올바르지 않습니다.')
+        return results
+
+    for name, case in raw_patterns.items():
+        result = analyze_pattern(name, case, filters)
+        print_result(result)
+        results.append(result)
+
+    return results
+
+
 def run_json_mode():
     """모드 2: data.json의 필터와 패턴을 읽어 일괄 판정한다."""
-    print('아직 구현되지 않은 기능입니다. (4단계에서 작성)')
+    data = load_json(DATA_FILE)
+    if data is None:
+        return []
+
+    print_header(1, '필터 로드')
+    filters = load_filters(data.get('filters'))
+
+    print_header(2, '패턴 분석 (라벨 정규화 적용)')
+    return analyze_patterns(data.get('patterns'), filters)
 
 
 def main():
